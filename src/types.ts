@@ -36,6 +36,20 @@ export type LostTallyRecord = {
   department: string;
   createdAt: string;
   foundAt: string | null;
+  workspaceId?: string | null;
+  updatedAt?: string;
+  serverVersion?: number | null;
+  syncState?: SyncState;
+  conflictSnapshot?: LostTallyRecord | null;
+};
+
+export type LostTallyOutboxOperation = {
+  operationId: string;
+  tallyId: string;
+  workspaceId: string;
+  expectedVersion: number | null;
+  createdAt: string;
+  error?: string;
 };
 
 export type Workspace = {

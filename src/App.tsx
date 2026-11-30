@@ -2,13 +2,17 @@ import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   conflictedCount,
+  conflictedLostTallyCount,
+  copyLocalLostTalliesToWorkspace,
   copyLocalRecordsToWorkspace,
   getRecord,
   initializeDatabase,
   listLostTallies,
   listRecords,
+  localLostTallyCount as getLocalLostTallyCount,
   localRecordCount,
   pendingCount as getPendingCount,
+  pendingLostTallyCount as getPendingLostTallyCount,
   removeLocalRecord,
   replaceLocalRecords,
   saveLostTally as saveLostTallyToDatabase,
@@ -19,7 +23,7 @@ import {
 import { downloadPdfReport } from "./reports";
 import { formatDate, formatTime } from "./reportFormatting";
 import { supabaseConfigured } from "./supabase";
-import { accessWorkspace, resolveConflict, syncWorkspace } from "./sync";
+import { accessWorkspace, resolveConflict, resolveLostTallyConflict as resolveLostTallySyncConflict, syncWorkspace } from "./sync";
 import type { LogRecord, LostTallyRecord, Payment, RecordItem, Workspace } from "./types";
 
 type DraftItem = Omit<RecordItem, "id"> & { id?: string; collectorName?: string };
@@ -256,6 +260,7 @@ function App() {
   const [syncLabel, setSyncLabel] = useState("Local device");
   const [pendingChanges, setPendingChanges] = useState(0);
   const [localCount, setLocalCount] = useState(0);
+  const [localLostTallyCount, setLocalLostTallyCount] = useState(0);
   const [conflicts, setConflicts] = useState(0);
   const [workspaceDialog, setWorkspaceDialog] = useState(false);
   const [workspaceMode, setWorkspaceMode] = useState<"create" | "join">("join");
@@ -339,23 +344,26 @@ function App() {
           const savedScope = await getMetadata(SCOPE_KEY);
           const restoredScope = savedScope === "workspace" && restoredWorkspace ? "workspace" : "local";
           const savedRecords = await listRecords(restoredScope === "workspace" ? restoredWorkspace?.id ?? null : null);
-          const savedLostTallies = await listLostTallies();
+          const savedLostTallies = await listLostTallies(restoredScope === "workspace" ? restoredWorkspace?.id ?? null : null);
           if (active) {
             setWorkspace(restoredWorkspace);
             setDataScope(restoredScope);
             setRecords(savedRecords);
             setLostTallies(savedLostTallies);
             setLocalCount(await localRecordCount());
+            setLocalLostTallyCount(await getLocalLostTallyCount());
             setStorageReady(true);
           }
           if (active && restoredScope === "workspace" && restoredWorkspace && navigator.onLine) {
             await runSync(restoredWorkspace);
+            await refreshRecords("workspace", restoredWorkspace);
           }
         } catch (error) {
           if (active) {
             setToast({ kind: "error", message: error instanceof Error ? error.message : "Could not initialize local storage." });
             setRecords(await listRecords(null));
-            setLostTallies(await listLostTallies());
+            setLostTallies(await listLostTallies(null));
+            setLocalLostTallyCount(await getLocalLostTallyCount());
             setStorageReady(true);
           }
         }
@@ -365,7 +373,8 @@ function App() {
       void initializeDatabase([], false).then(async () => {
         if (active) {
           setRecords(await listRecords(null));
-          setLostTallies(await listLostTallies());
+          setLostTallies(await listLostTallies(null));
+          setLocalLostTallyCount(await getLocalLostTallyCount());
           setStorageReady(true);
         }
       }).catch((databaseError: unknown) => {
@@ -417,19 +426,49 @@ function App() {
   const refreshRecords = async (scope: "local" | "workspace" = dataScope, target = workspace) => {
     try {
       const workspaceId = scope === "workspace" ? target?.id : null;
-      setRecords(await listRecords(workspaceId ?? null));
-      setLocalCount(await localRecordCount());
+      const [nextRecords, nextLostTallies, nextLocalCount, nextLocalLostTallyCount] = await Promise.all([
+        listRecords(workspaceId ?? null),
+        listLostTallies(workspaceId ?? null),
+        localRecordCount(),
+        getLocalLostTallyCount(),
+      ]);
+      setRecords(nextRecords);
+      setLostTallies(nextLostTallies);
+      setLocalCount(nextLocalCount);
+      setLocalLostTallyCount(nextLocalLostTallyCount);
       if (target) {
-        setPendingChanges(await getPendingCount(target.id));
-        setConflicts(await conflictedCount(target.id));
+        const [entryPending, tallyPending, entryConflicts, tallyConflicts] = await Promise.all([
+          getPendingCount(target.id),
+          getPendingLostTallyCount(target.id),
+          conflictedCount(target.id),
+          conflictedLostTallyCount(target.id),
+        ]);
+        setPendingChanges(entryPending + tallyPending);
+        setConflicts(entryConflicts + tallyConflicts);
       }
     } catch (error) {
       setToast({ kind: "error", message: error instanceof Error ? `Could not load records: ${error.message}` : "Could not load records." });
     }
   };
 
-  const refreshLostTallies = async () => {
-    setLostTallies(await listLostTallies());
+  const refreshLostTallies = async (scope: "local" | "workspace" = dataScope, target = workspace) => {
+    const workspaceId = scope === "workspace" ? target?.id : null;
+    const [nextLostTallies, nextLocalCount] = await Promise.all([
+      listLostTallies(workspaceId ?? null),
+      getLocalLostTallyCount(),
+    ]);
+    setLostTallies(nextLostTallies);
+    setLocalLostTallyCount(nextLocalCount);
+    if (target) {
+      const [entryPending, tallyPending, entryConflicts, tallyConflicts] = await Promise.all([
+        getPendingCount(target.id),
+        getPendingLostTallyCount(target.id),
+        conflictedCount(target.id),
+        conflictedLostTallyCount(target.id),
+      ]);
+      setPendingChanges(entryPending + tallyPending);
+      setConflicts(entryConflicts + tallyConflicts);
+    }
   };
 
   const runSync = async (target = workspace) => {
@@ -446,22 +485,31 @@ function App() {
     setSyncLabel("Syncing…");
     try {
       await syncWorkspace(target);
-      const [remaining, unresolved] = await Promise.all([
+      const [entryPending, tallyPending, entryConflicts, tallyConflicts] = await Promise.all([
         getPendingCount(target.id),
+        getPendingLostTallyCount(target.id),
         conflictedCount(target.id),
+        conflictedLostTallyCount(target.id),
       ]);
+      const remaining = entryPending + tallyPending;
+      const unresolved = entryConflicts + tallyConflicts;
       setPendingChanges(remaining);
       setConflicts(unresolved);
       setSyncLabel(unresolved ? "Resolve sync conflicts" : remaining ? `${remaining} changes waiting to sync` : "All changes synced");
       if (dataScope === "workspace" && workspace?.id === target.id) await refreshRecords("workspace", target);
     } catch (error) {
-      const [remaining, unresolved] = await Promise.all([
+      const [entryPending, tallyPending, entryConflicts, tallyConflicts] = await Promise.all([
         getPendingCount(target.id),
+        getPendingLostTallyCount(target.id),
         conflictedCount(target.id),
+        conflictedLostTallyCount(target.id),
       ]);
+      const remaining = entryPending + tallyPending;
+      const unresolved = entryConflicts + tallyConflicts;
       setPendingChanges(remaining);
       setConflicts(unresolved);
       setSyncLabel(unresolved ? "Resolve sync conflicts" : "Sync needs attention");
+      if (dataScope === "workspace" && workspace?.id === target.id) await refreshRecords("workspace", target);
       setToast({ kind: "error", message: error instanceof Error ? error.message : "Could not sync changes." });
     } finally {
       syncInProgress.current = false;
@@ -673,26 +721,31 @@ function App() {
       department: lostDepartment.trim(),
       createdAt: new Date().toISOString(),
       foundAt: null,
+      workspaceId: dataScope === "workspace" ? workspace?.id ?? null : null,
+      serverVersion: null,
+      syncState: dataScope === "workspace" ? "pending" : "local",
     };
     try {
       await saveLostTallyToDatabase(record);
-      await refreshLostTallies();
+      await refreshLostTallies(dataScope, workspace);
       setLostTallyNo("");
       setLostDepositor("");
       setLostAmount("");
       setLostDepartment("");
       setToast({ kind: "success", message: `Tally No ${normalizedTallyNo} recorded as lost.` });
+      if (record.workspaceId && navigator.onLine) await runSync(workspace);
     } catch (error) {
       setToast({ kind: "error", message: error instanceof Error ? `Could not save Lost Tally: ${error.message}` : "Could not save Lost Tally." });
     }
   };
 
   const markLostTallyFound = async (record: LostTallyRecord) => {
-    if (record.foundAt) return;
+    if (record.foundAt || record.syncState === "conflict") return;
     try {
       await saveLostTallyToDatabase({ ...record, foundAt: new Date().toISOString() });
-      await refreshLostTallies();
+      await refreshLostTallies(dataScope, workspace);
       setToast({ kind: "success", message: `Tally No ${record.tallyNo} marked as found.` });
+      if (record.workspaceId && navigator.onLine) await runSync(workspace);
     } catch (error) {
       setToast({ kind: "error", message: error instanceof Error ? `Could not update Lost Tally: ${error.message}` : "Could not update Lost Tally." });
     }
@@ -876,7 +929,16 @@ function App() {
 
   const exportBackup = () => {
     const backupRecords = records.filter((record) => !record.deletedAt).map(normalizeRecord);
-    const blob = new Blob([JSON.stringify({ format: "daily-data-logger-backup", version: 2, exportedAt: new Date().toISOString(), records: backupRecords, lostTallies }, null, 2)], { type: "application/json" });
+    const backupLostTallies = lostTallies.map((record) => ({
+      id: record.id,
+      tallyNo: record.tallyNo,
+      depositor: record.depositor,
+      amount: record.amount,
+      department: record.department,
+      createdAt: record.createdAt,
+      foundAt: record.foundAt,
+    }));
+    const blob = new Blob([JSON.stringify({ format: "daily-data-logger-backup", version: 2, exportedAt: new Date().toISOString(), records: backupRecords, lostTallies: backupLostTallies }, null, 2)], { type: "application/json" });
     const link = document.createElement("a");
     const url = URL.createObjectURL(blob);
     link.href = url;
@@ -931,7 +993,10 @@ function App() {
     setDataScope(scope);
     await setMetadata(SCOPE_KEY, scope);
     await refreshRecords(scope, workspace);
-    if (scope === "workspace" && workspace && navigator.onLine) await runSync(workspace);
+    if (scope === "workspace" && workspace && navigator.onLine) {
+      await runSync(workspace);
+      await refreshRecords("workspace", workspace);
+    }
   };
 
   const connectWorkspace = async (values: { action: "create" | "join"; name: string; code: string }) => {
@@ -951,6 +1016,7 @@ function App() {
       setToast({ kind: "success", message: `Connected to ${connected.name}. Local records were not shared.` });
       await refreshRecords("workspace", connected);
       await runSync(connected);
+      await refreshRecords("workspace", connected);
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : "Could not connect to the workspace.");
     } finally {
@@ -971,6 +1037,35 @@ function App() {
       setToast({ kind: "error", message: error instanceof Error ? `Could not upload local records: ${error.message}` : "Could not upload local records." });
     } finally {
       setBusy(false);
+    }
+  };
+
+  const uploadLocalLostTallies = async () => {
+    if (!workspace || !localLostTallyCount) return;
+    if (!window.confirm(`Copy ${localLostTallyCount} local Lost Tally ${localLostTallyCount === 1 ? "record" : "records"} to ${workspace.name}? The local originals will be kept.`)) return;
+    setBusy(true);
+    try {
+      const { copied, skipped } = await copyLocalLostTalliesToWorkspace(workspace.id);
+      await refreshRecords("workspace", workspace);
+      setToast({
+        kind: skipped ? "error" : "success",
+        message: `${copied} local Lost Tally ${copied === 1 ? "record" : "records"} copied${skipped ? `; ${skipped} skipped because the workspace already has that active Tally No` : ""}.`,
+      });
+      if (navigator.onLine) await runSync(workspace);
+    } catch (error) {
+      setToast({ kind: "error", message: error instanceof Error ? `Could not copy local Lost Tally records: ${error.message}` : "Could not copy local Lost Tally records." });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resolveLostTallyConflict = async (record: LostTallyRecord, choice: "local" | "server") => {
+    try {
+      await resolveLostTallySyncConflict(record, choice);
+      await refreshLostTallies(dataScope, workspace);
+      if (workspace && navigator.onLine) await runSync(workspace);
+    } catch (error) {
+      setToast({ kind: "error", message: error instanceof Error ? `Could not resolve Lost Tally conflict: ${error.message}` : "Could not resolve Lost Tally conflict." });
     }
   };
 
@@ -1034,6 +1129,7 @@ function App() {
           <span className="privacy-dot" />
           <span><strong>{workspace.name}</strong> · {syncLabel}{pendingChanges > 0 && ` · ${pendingChanges} pending`}</span>
           {localCount > 0 && <button type="button" className="text-button" onClick={() => void uploadLocalRecords()} disabled={busy}>Copy {localCount} local {localCount === 1 ? "record" : "records"} to workspace</button>}
+          {localLostTallyCount > 0 && <button type="button" className="text-button" onClick={() => void uploadLocalLostTallies()} disabled={busy}>Copy {localLostTallyCount} local Lost Tally {localLostTallyCount === 1 ? "record" : "records"} to workspace</button>}
         </div>}
         {!supabaseConfigured && <div className="sync-banner setup-hint">
           Team sync is optional. Configure a Supabase project to connect devices; local logging and offline storage work without it.
@@ -1207,32 +1303,41 @@ function App() {
                     <Field label="Amount deposited" required><input type="number" min={0} step="0.01" value={lostAmount} onChange={(event) => setLostAmount(event.target.value)} placeholder="0.00" required /></Field>
                     <Field label="Department (optional)"><input value={lostDepartment} onChange={(event) => setLostDepartment(event.target.value)} placeholder="Department" maxLength={100} /></Field>
                   </div>
-                  <p className="muted lost-tally-note">A Tally No marked as lost is blocked on entry forms. Mark it Found to release it for reuse.</p>
+                  <p className="muted lost-tally-note">A Tally No marked as lost is blocked on entry forms. Mark it Found to release it for reuse. {dataScope === "workspace" ? "This record is saved to the shared workspace and queued if you are offline." : "This record is saved on this device."}</p>
                   <div className="form-actions"><button type="submit" className="button button-primary">Save lost tally</button></div>
                 </form>
 
                 <section className="panel history-panel lost-tally-register" aria-labelledby="lost-tally-records-heading">
                   <div className="panel-heading records-heading">
                     <div><p className="eyebrow">Register</p><h2 id="lost-tally-records-heading">Lost tally records <span className="count-badge">{lostTallies.length}</span></h2></div>
-                    <span className="muted">{activeLostTallyNumbers.size} currently lost</span>
+                    <span className="muted">{activeLostTallyNumbers.size} currently lost{dataScope === "workspace" ? ` · ${pendingChanges} workspace changes pending` : ""}</span>
                   </div>
                   <label className="search-field"><span aria-hidden="true">⌕</span><input aria-label="Search Lost Tally records" value={lostSearch} onChange={(event) => setLostSearch(event.target.value)} placeholder="Search Tally No, depositor, department…" /></label>
-                  <p className="muted lost-tally-note">Saved on this device, including while you are viewing a shared workspace.</p>
+                  <p className="muted lost-tally-note">{dataScope === "workspace" ? "These records are shared with authorized devices in this workspace." : "These records are saved on this device. Switch to a workspace to share them."}</p>
                   {visibleLostTallies.length === 0
                     ? <EmptyState title={lostTallies.length ? "No matching Lost Tally records" : "No lost tallies yet"} detail={lostTallies.length ? "Try another Tally No, depositor, or department." : "Use the form to record a lost tally."} />
                     : <div className="lost-tally-list">{visibleLostTallies.map((record) => <article className="lost-tally-card" key={record.id}>
                       <div className="lost-tally-details">
-                        <div className="lost-tally-title"><strong>Tally No {record.tallyNo}</strong><span className="lost-tally-status" data-found={record.foundAt ? "true" : "false"}>{record.foundAt ? "Found" : "Lost"}</span></div>
+                        <div className="lost-tally-title"><strong>Tally No {record.tallyNo}</strong><span className="lost-tally-status" data-found={record.foundAt ? "true" : "false"}>{record.foundAt ? "Found" : "Lost"}</span>
+                          {record.syncState === "pending" && <span className="sync-chip">Waiting to sync</span>}
+                          {record.syncState === "failed" && <span className="sync-chip sync-failed">Sync failed · retry online</span>}
+                          {record.syncState === "conflict" && <span className="sync-chip">Sync conflict</span>}
+                        </div>
                         <p>{record.depositor} <span className="dot">·</span> Amount deposited: {new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(record.amount)}</p>
                         {record.department && <p>Department: {record.department}</p>}
                         <small>Recorded {new Date(record.createdAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}</small>
                         {record.foundAt && <small className="found-time">Found {new Date(record.foundAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}</small>}
+                        {record.syncState === "conflict" && <div className="lost-tally-conflict">
+                          <span>This Lost Tally changed on another device. Choose which version to keep.</span>
+                          <button type="button" className="text-button" onClick={() => void resolveLostTallyConflict(record, "server")}>Use shared version</button>
+                          <button type="button" className="text-button" onClick={() => void resolveLostTallyConflict(record, "local")}>Keep this version</button>
+                        </div>}
                       </div>
-                      {!record.foundAt && <button type="button" className="button button-outline found-button" onClick={() => void markLostTallyFound(record)}>Found</button>}
+                      {!record.foundAt && record.syncState !== "conflict" && <button type="button" className="button button-outline found-button" onClick={() => void markLostTallyFound(record)}>Found</button>}
                     </article>)}</div>}
                 </section>
               </div>
-              <div className="data-footnote"><span className="privacy-dot" /> Lost Tally records are saved in this browser and included in JSON backups.</div>
+              <div className="data-footnote"><span className="privacy-dot" /> Lost Tally records are included in JSON backups{dataScope === "workspace" ? " and sync with this workspace while online." : " on this device."}</div>
             </motion.div>
           )}
         </AnimatePresence>

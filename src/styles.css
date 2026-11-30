@@ -267,6 +267,8 @@ h1,h2,h3,p { overflow-wrap:anywhere; }
 .lost-tally-details small { display:block; margin-top:5px; color:var(--faint); font-size:9px; }
 .lost-tally-details .found-time { color:var(--green); }
 .found-button { flex:0 0 auto; }
+.lost-tally-conflict { display:flex; flex-wrap:wrap; align-items:center; gap:7px; margin-top:9px; padding:8px; border:1px solid color-mix(in srgb,var(--amber) 35%,var(--line)); border-radius:8px; background:color-mix(in srgb,var(--amber) 5%,var(--surface)); color:var(--muted); font-size:10px; }
+.lost-tally-conflict span { flex-basis:100%; }
 
 @media (max-width: 700px) {
   .topbar { height:auto; flex-wrap:wrap; gap:10px; padding-bottom:12px; }

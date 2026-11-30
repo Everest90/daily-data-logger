@@ -2,7 +2,7 @@
 
 A responsive, offline-first React app for multi-item daily handoffs. Existing entry, search, filters, history, reminders, themes, and backup workflows remain in place. Records now use IndexedDB; optional team workspaces sync through Supabase.
 
-The Today view offers Quick entry and Full entry modes. Quick entry defaults to Powerbank / None and includes a custom item field when Others is selected. Daily overview and each history date show item counts by type. Selecting an existing depositor suggestion loads that depositor's latest entry details into the active form; item IDs are regenerated so the new entry stays independent. Quick entry reuses the visible Tally No, type, statement, and custom item values while retaining its Not Yet payment default. Depositor names are required; Tally Nos are optional whole numbers from 1 to 10000. A Tally No remains unavailable for new entries while any earlier entry using it has pending items or while it is recorded as lost. The Lost Tally view stores the depositor, amount, optional department, and recorded/found timestamps locally; marking a tally Found releases it for reuse. Lost Tally records are included in JSON backups but are not synchronized to shared workspaces. Payment can be changed directly from record lists, collected entries show their collection time, and up to five entries can be pinned to the top of matching search results on this device. Notifications dismiss after five seconds. Check-in is no longer shown; older saved check-in values remain stored for compatibility. Existing entries can be edited directly in the Today or history record list.
+The Today view offers Quick entry and Full entry modes. Quick entry defaults to Powerbank / None and includes a custom item field when Others is selected. Daily overview and each history date show item counts by type. Selecting an existing depositor suggestion loads that depositor's latest entry details into the active form; item IDs are regenerated so the new entry stays independent. Quick entry reuses the visible Tally No, type, statement, and custom item values while retaining its Not Yet payment default. Depositor names are required; Tally Nos are optional whole numbers from 1 to 10000. A Tally No remains unavailable for new entries while any earlier entry using it has pending items or while it is recorded as lost. Lost Tally records include depositor, amount, optional department, and recorded/found timestamps; they are stored locally or synchronized within the selected workspace. Existing local Lost Tally records can be explicitly copied into a workspace without removing their local originals. Payment can be changed directly from record lists, collected entries show their collection time, and up to five entries can be pinned to the top of matching search results on this device. Notifications dismiss after five seconds. Check-in is no longer shown; older saved check-in values remain stored for compatibility. Existing entries can be edited directly in the Today or history record list.
 
 ## Uploading the project to GitHub safely
 
@@ -49,8 +49,9 @@ Supabase is optional. The frontend is a static app; Supabase is only the databas
 4. Apply the SQL migrations in `supabase/migrations` in filename order:
    - [`202611050001_daily_data_logger.sql`](./supabase/migrations/202611050001_daily_data_logger.sql)
    - [`202611110001_optional_numeric_labels.sql`](./supabase/migrations/202611110001_optional_numeric_labels.sql)
+   - [`202611300001_workspace_lost_tallies.sql`](./supabase/migrations/202611300001_workspace_lost_tallies.sql)
 
-   For a manual setup, open **SQL Editor**, paste and run the first file, then paste and run the second. For CLI setup, from this project directory run:
+   For a manual setup, open **SQL Editor**, paste and run each file in that order. For CLI setup, from this project directory run:
 
    ```sh
    npx supabase login
@@ -98,12 +99,12 @@ The Project URL and anon/publishable key are public client configuration and wil
 1. Open the deployed app and select **Connect workspace**.
 2. On the first device, choose **Create workspace**, provide a workspace name, and choose a strong, unique access code (at least 12 characters). Store it in a trusted password manager.
 3. On each additional device, open the same deployed site, choose **Join workspace**, and enter that exact access code.
-4. To upload records that already exist in local device mode, switch to the workspace and explicitly choose **Copy local records to workspace**. The app does not upload local records automatically; local originals are retained.
+4. To upload records that already exist in local device mode, switch to the workspace and explicitly choose **Copy local records to workspace**. To share existing Lost Tally reports, choose **Copy local Lost Tally records to workspace**. The app does not upload local records automatically; local originals are retained.
 5. To return to device-only data, switch back to **Local device**. Local and workspace records are separate datasets.
 
 The access code acts as a shared bearer credential: every person who knows it can read, add, edit, and delete workspace records. There are no individual team accounts, roles, or per-record permissions. Share it only with trusted team members. If it is exposed, create a replacement workspace/code and have devices re-authorize. If a device is lost, revoke its membership by setting its row's `revoked_at` in Supabase's `workspace_devices` table.
 
-The migrations enable row-level security; workspace reads require an authorized device, and writes use a version-checked database function. If two devices edit the same record before syncing, the app reports a conflict and asks whether to **Use shared version** or **Keep my version**. Pending changes remain queued on the device until synchronization succeeds.
+The migrations enable row-level security; workspace reads and writes require an authorized device. Daily entries use a version-checked database function, and Lost Tally updates use version-checked writes. If two devices edit the same record before syncing, the app reports a conflict and asks whether to **Use shared version** or **Keep my version**. Pending changes remain queued on the device until synchronization succeeds.
 
 ## Deploy and install
 
@@ -130,7 +131,7 @@ The app saves and queues workspace changes on-device first. The service worker c
 
 ## Storage, restore, and reports
 
-- **Download backup** exports the current local or workspace view and device-local Lost Tally records as validated JSON. Restore is available in Local device mode and replaces local records and Lost Tally records; it does not overwrite shared workspace data.
+- **Download backup** exports the current local or workspace view, including its Lost Tally records, as validated JSON. Restore is available in Local device mode and replaces local records and Lost Tally records; it does not overwrite shared workspace data.
 - Workspace PDFs identify a local copy when offline or when there are unsynced changes. Run **Sync now** and wait for **All changes synced** before relying on a team-wide report.
 - Today's and all-records reports download structured PDFs with itemized details and page numbers.
 - Deletions can be undone immediately. Shared deletions are queued and synced like other changes.

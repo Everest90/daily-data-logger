@@ -1,5 +1,5 @@
 import Dexie, { type Table } from "dexie";
-import type { LogRecord, LostTallyRecord, OutboxOperation } from "./types";
+import type { LogRecord, LostTallyOutboxOperation, LostTallyRecord, OutboxOperation } from "./types";
 
 const MIGRATION_KEY = "localStorageMigration.v1";
 const LEGACY_STORAGE_KEY = "daily-data-logger.records.v1";
@@ -7,6 +7,7 @@ const LEGACY_STORAGE_KEY = "daily-data-logger.records.v1";
 class LoggerDatabase extends Dexie {
   entries!: Table<LogRecord, string>;
   lostTallies!: Table<LostTallyRecord, string>;
+  lostTallyOutbox!: Table<LostTallyOutboxOperation, string>;
   outbox!: Table<OutboxOperation, string>;
   metadata!: Table<{ key: string; value: string }, string>;
 
@@ -20,6 +21,13 @@ class LoggerDatabase extends Dexie {
     this.version(2).stores({
       entries: "id, workspaceId, date, updatedAt, syncState, deletedAt",
       lostTallies: "id, tallyNo, createdAt, foundAt",
+      outbox: "operationId, entryId, workspaceId, createdAt",
+      metadata: "key",
+    });
+    this.version(3).stores({
+      entries: "id, workspaceId, date, updatedAt, syncState, deletedAt",
+      lostTallies: "id, tallyNo, createdAt, foundAt, workspaceId, syncState",
+      lostTallyOutbox: "operationId, tallyId, workspaceId, createdAt",
       outbox: "operationId, entryId, workspaceId, createdAt",
       metadata: "key",
     });
@@ -87,7 +95,7 @@ export async function removeLocalRecord(recordId: string): Promise<void> {
 }
 
 export async function replaceLocalRecords(records: LogRecord[], lostTallies: LostTallyRecord[] = []): Promise<void> {
-  await database.transaction("rw", database.entries, database.lostTallies, database.outbox, async () => {
+  await database.transaction("rw", database.entries, database.lostTallies, database.outbox, database.lostTallyOutbox, async () => {
     const allRecords = await database.entries.toArray();
     const localIds = new Set(allRecords.filter((record) => record.workspaceId === null).map((record) => record.id));
     const ids = [...localIds];
@@ -102,30 +110,176 @@ export async function replaceLocalRecords(records: LogRecord[], lostTallies: Los
         conflictSnapshot: null,
       })));
     }
-    await database.lostTallies.clear();
-    if (lostTallies.length) await database.lostTallies.bulkPut(lostTallies);
+    const localLostTallies = (await database.lostTallies.toArray()).filter((record) => !record.workspaceId);
+    if (localLostTallies.length) {
+      await database.lostTallies.bulkDelete(localLostTallies.map((record) => record.id));
+    }
+    if (lostTallies.length) {
+      await database.lostTallies.bulkPut(lostTallies.map((record) => ({
+        ...record,
+        workspaceId: null,
+        updatedAt: record.updatedAt ?? record.createdAt,
+        serverVersion: null,
+        syncState: "local",
+        conflictSnapshot: null,
+      })));
+    }
     const localOperations = await database.outbox.toArray();
     const obsolete = localOperations.filter((operation) => localIds.has(operation.entryId));
     if (obsolete.length) await database.outbox.bulkDelete(obsolete.map((operation) => operation.operationId));
+    const localTallyIds = new Set(localLostTallies.map((record) => record.id));
+    const localTallyOperations = await database.lostTallyOutbox.toArray();
+    const obsoleteTallyOperations = localTallyOperations.filter((operation) => localTallyIds.has(operation.tallyId));
+    if (obsoleteTallyOperations.length) {
+      await database.lostTallyOutbox.bulkDelete(obsoleteTallyOperations.map((operation) => operation.operationId));
+    }
   });
 }
 
-export async function listLostTallies(): Promise<LostTallyRecord[]> {
+function normalizeLostTally(record: LostTallyRecord): LostTallyRecord {
+  return {
+    ...record,
+    workspaceId: record.workspaceId ?? null,
+    updatedAt: record.updatedAt ?? record.createdAt,
+    serverVersion: record.serverVersion ?? null,
+    syncState: record.syncState ?? "local",
+    conflictSnapshot: record.conflictSnapshot ?? null,
+  };
+}
+
+export async function listLostTallies(workspaceId: string | null = null): Promise<LostTallyRecord[]> {
   return (await database.lostTallies.toArray())
+    .map(normalizeLostTally)
+    .filter((record) => record.workspaceId === workspaceId)
     .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
 }
 
 export async function saveLostTally(record: LostTallyRecord): Promise<void> {
-  await database.transaction("rw", database.lostTallies, async () => {
+  const saved = normalizeLostTally({
+    ...record,
+    updatedAt: new Date().toISOString(),
+    syncState: record.workspaceId ? "pending" : "local",
+  });
+  await database.transaction("rw", database.lostTallies, database.lostTallyOutbox, async () => {
     if (!record.foundAt) {
-      const activeDuplicate = await database.lostTallies
-        .where("tallyNo")
-        .equals(record.tallyNo)
-        .filter((existing) => !existing.foundAt && existing.id !== record.id)
-        .first();
-      if (activeDuplicate) throw new Error(`Tally No ${record.tallyNo} is already marked as lost.`);
+      const activeDuplicate = (await database.lostTallies.toArray())
+        .map(normalizeLostTally)
+        .find((existing) => existing.workspaceId === saved.workspaceId &&
+          existing.tallyNo === saved.tallyNo && !existing.foundAt && existing.id !== saved.id);
+      if (activeDuplicate) {
+        throw new Error(`Tally No ${record.tallyNo} is already marked as lost.`);
+      }
     }
-    await database.lostTallies.put(record);
+    await database.lostTallies.put(saved);
+    if (!saved.workspaceId) return;
+
+    const existing = await database.lostTallyOutbox.where("tallyId").equals(saved.id).first();
+    await database.lostTallyOutbox.put({
+      operationId: existing?.operationId ?? crypto.randomUUID(),
+      tallyId: saved.id,
+      workspaceId: saved.workspaceId,
+      expectedVersion: existing?.expectedVersion ?? saved.serverVersion ?? null,
+      createdAt: existing?.createdAt ?? new Date().toISOString(),
+    });
+  });
+}
+
+export async function localLostTallyCount(): Promise<number> {
+  return (await database.lostTallies.toArray())
+    .filter((record) => !record.workspaceId).length;
+}
+
+export async function copyLocalLostTalliesToWorkspace(workspaceId: string): Promise<{ copied: number; skipped: number }> {
+  const localRecords = await listLostTallies(null);
+  let copied = 0;
+  let skipped = 0;
+  for (const record of localRecords) {
+    const marker = `workspaceLostTallyCopy:${workspaceId}:${record.id}`;
+    await database.transaction("rw", database.lostTallies, database.lostTallyOutbox, database.metadata, async () => {
+      if (await database.metadata.get(marker)) return;
+      const activeDuplicate = !record.foundAt && (await database.lostTallies.toArray()).some((existing) =>
+        existing.workspaceId === workspaceId && existing.tallyNo === record.tallyNo && !existing.foundAt);
+      if (activeDuplicate) {
+        skipped += 1;
+        return;
+      }
+
+      const copy: LostTallyRecord = normalizeLostTally({
+        ...record,
+        id: crypto.randomUUID(),
+        workspaceId,
+        updatedAt: new Date().toISOString(),
+        serverVersion: null,
+        syncState: "pending",
+        conflictSnapshot: null,
+      });
+      await database.lostTallies.put(copy);
+      await database.lostTallyOutbox.put({
+        operationId: crypto.randomUUID(),
+        tallyId: copy.id,
+        workspaceId,
+        expectedVersion: null,
+        createdAt: new Date().toISOString(),
+      });
+      await database.metadata.put({ key: marker, value: copy.id });
+      copied += 1;
+    });
+  }
+  return { copied, skipped };
+}
+
+export async function pendingLostTallyCount(workspaceId: string): Promise<number> {
+  return database.lostTallyOutbox.where("workspaceId").equals(workspaceId).count();
+}
+
+export async function conflictedLostTallyCount(workspaceId: string): Promise<number> {
+  return (await database.lostTallies.toArray()).filter((record) =>
+    record.workspaceId === workspaceId && record.syncState === "conflict").length;
+}
+
+export async function reconcileLostTallyConflict(
+  record: LostTallyRecord,
+  choice: "local" | "server",
+): Promise<void> {
+  if (!record.workspaceId) throw new Error("The conflicted Lost Tally has no workspace.");
+  const workspaceId = record.workspaceId;
+  await database.transaction("rw", database.lostTallies, database.lostTallyOutbox, async () => {
+    const queued = await database.lostTallyOutbox.where("tallyId").equals(record.id).first();
+    if (choice === "server") {
+      if (record.conflictSnapshot) {
+        await database.lostTallies.put(record.conflictSnapshot);
+      } else {
+        await database.lostTallies.delete(record.id);
+      }
+      if (queued) await database.lostTallyOutbox.delete(queued.operationId);
+      return;
+    }
+
+    const serverVersion = record.conflictSnapshot?.serverVersion ?? null;
+    const updated = normalizeLostTally({
+      ...record,
+      updatedAt: new Date().toISOString(),
+      serverVersion,
+      syncState: "pending",
+      conflictSnapshot: null,
+    });
+    await database.lostTallies.put(updated);
+    if (queued) {
+      await database.lostTallyOutbox.put({
+        ...queued,
+        expectedVersion: serverVersion,
+        createdAt: new Date().toISOString(),
+        error: undefined,
+      });
+    } else {
+      await database.lostTallyOutbox.put({
+        operationId: crypto.randomUUID(),
+        tallyId: updated.id,
+        workspaceId,
+        expectedVersion: serverVersion,
+        createdAt: new Date().toISOString(),
+      });
+    }
   });
 }
 

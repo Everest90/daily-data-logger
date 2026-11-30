@@ -1,6 +1,24 @@
-import { database, pendingCount } from "./database";
+import {
+  database,
+  pendingCount,
+  pendingLostTallyCount,
+  reconcileLostTallyConflict,
+} from "./database";
 import { getSupabase } from "./supabase";
-import type { LogRecord, OutboxOperation, Payment, RecordItem, Workspace } from "./types";
+import type { LogRecord, LostTallyRecord, OutboxOperation, Payment, RecordItem, Workspace } from "./types";
+
+type ServerLostTally = {
+  id: string;
+  workspace_id: string;
+  tally_no: number;
+  depositor: string;
+  amount_deposited: number;
+  department: string;
+  created_at: string;
+  found_at: string | null;
+  updated_at: string;
+  version: number;
+};
 
 type ServerItem = {
   id: string;
@@ -66,6 +84,231 @@ function isTimestamp(value: unknown): value is string {
 
 function isNullableTimestamp(value: unknown): value is string | null {
   return value === null || isTimestamp(value);
+}
+
+function parseServerLostTally(value: unknown): ServerLostTally {
+  if (!isObject(value) ||
+    typeof value.id !== "string" || !value.id ||
+    typeof value.workspace_id !== "string" || !value.workspace_id ||
+    !Number.isInteger(value.tally_no) || Number(value.tally_no) < 1 || Number(value.tally_no) > 10000 ||
+    typeof value.depositor !== "string" || !value.depositor.trim() ||
+    !Number.isFinite(Number(value.amount_deposited)) || Number(value.amount_deposited) < 0 ||
+    typeof value.department !== "string" ||
+    !isTimestamp(value.created_at) ||
+    !isNullableTimestamp(value.found_at) ||
+    !isTimestamp(value.updated_at) ||
+    !Number.isInteger(value.version) || Number(value.version) < 1) {
+    throw new Error("The server returned an invalid Lost Tally record.");
+  }
+  return {
+    id: value.id,
+    workspace_id: value.workspace_id,
+    tally_no: Number(value.tally_no),
+    depositor: value.depositor,
+    amount_deposited: Number(value.amount_deposited),
+    department: value.department,
+    created_at: value.created_at,
+    found_at: value.found_at,
+    updated_at: value.updated_at,
+    version: Number(value.version),
+  };
+}
+
+function toLocalLostTally(record: ServerLostTally): LostTallyRecord {
+  return {
+    id: record.id,
+    tallyNo: String(record.tally_no),
+    depositor: record.depositor,
+    amount: record.amount_deposited,
+    department: record.department,
+    createdAt: record.created_at,
+    foundAt: record.found_at,
+    updatedAt: record.updated_at,
+    workspaceId: record.workspace_id,
+    serverVersion: record.version,
+    syncState: "synced",
+    conflictSnapshot: null,
+  };
+}
+
+function lostTallyMatches(left: LostTallyRecord, right: LostTallyRecord): boolean {
+  return left.tallyNo === right.tallyNo &&
+    left.depositor === right.depositor &&
+    left.amount === right.amount &&
+    left.department === right.department &&
+    left.createdAt === right.createdAt &&
+    left.foundAt === right.foundAt;
+}
+
+async function loadServerLostTally(workspaceId: string, tallyId: string): Promise<LostTallyRecord | null> {
+  const supabase = await getSupabase();
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const { data, error } = await supabase
+    .from("workspace_lost_tallies")
+    .select("id, workspace_id, tally_no, depositor, amount_deposited, department, created_at, found_at, updated_at, version")
+    .eq("workspace_id", workspaceId)
+    .eq("id", tallyId)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data) return null;
+  const parsed = parseServerLostTally(data);
+  if (parsed.workspace_id !== workspaceId || parsed.id !== tallyId) {
+    throw new Error("The server returned a Lost Tally record from a different workspace.");
+  }
+  return toLocalLostTally(parsed);
+}
+
+async function syncWorkspaceLostTallies(workspace: Workspace): Promise<void> {
+  const supabase = await getSupabase();
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const operations = await database.lostTallyOutbox
+    .where("workspaceId")
+    .equals(workspace.id)
+    .sortBy("createdAt");
+
+  for (const operation of operations) {
+    const record = await database.lostTallies.get(operation.tallyId);
+    if (!record) {
+      await database.lostTallyOutbox.delete(operation.operationId);
+      continue;
+    }
+
+    try {
+      const payload = {
+        id: record.id,
+        workspace_id: operation.workspaceId,
+        tally_no: Number(record.tallyNo),
+        depositor: record.depositor,
+        amount_deposited: record.amount,
+        department: record.department,
+        created_at: record.createdAt,
+        found_at: record.foundAt,
+        updated_at: record.updatedAt ?? record.createdAt,
+      };
+      let applied: LostTallyRecord | null = null;
+      if (operation.expectedVersion === null) {
+        const { data, error } = await supabase
+          .from("workspace_lost_tallies")
+          .insert({ ...payload, version: 1 })
+          .select("id, workspace_id, tally_no, depositor, amount_deposited, department, created_at, found_at, updated_at, version")
+          .maybeSingle();
+        if (error) {
+          const current = await loadServerLostTally(operation.workspaceId, record.id);
+          if (current && lostTallyMatches(record, current)) applied = current;
+          else throw new Error(error.message);
+        } else if (data) {
+          applied = toLocalLostTally(parseServerLostTally(data));
+        } else {
+          throw new Error("The server did not confirm the Lost Tally insert.");
+        }
+      } else {
+        const { data, error } = await supabase
+          .from("workspace_lost_tallies")
+          .update({
+            tally_no: payload.tally_no,
+            depositor: payload.depositor,
+            amount_deposited: payload.amount_deposited,
+            department: payload.department,
+            found_at: payload.found_at,
+            updated_at: payload.updated_at,
+            version: operation.expectedVersion + 1,
+          })
+          .eq("workspace_id", operation.workspaceId)
+          .eq("id", record.id)
+          .eq("version", operation.expectedVersion)
+          .select("id, workspace_id, tally_no, depositor, amount_deposited, department, created_at, found_at, updated_at, version")
+          .maybeSingle();
+        if (error) throw new Error(error.message);
+        if (data) {
+          applied = toLocalLostTally(parseServerLostTally(data));
+        } else {
+          const current = await loadServerLostTally(operation.workspaceId, record.id);
+          if (current && lostTallyMatches(record, current)) applied = current;
+          else {
+            await database.lostTallies.update(record.id, {
+              syncState: "conflict",
+              conflictSnapshot: current,
+            });
+            continue;
+          }
+        }
+      }
+
+      if (!applied) throw new Error("The server did not confirm the Lost Tally change.");
+      const appliedRecord = applied;
+      await database.transaction("rw", database.lostTallies, database.lostTallyOutbox, async () => {
+        const latest = await database.lostTallies.get(record.id);
+        if (!latest) {
+          await database.lostTallyOutbox.delete(operation.operationId);
+          return;
+        }
+        const changedDuringSync = !lostTallyMatches(latest, record);
+        if (changedDuringSync) {
+          await database.lostTallies.put({
+            ...latest,
+            serverVersion: appliedRecord.serverVersion,
+            syncState: "pending",
+            conflictSnapshot: null,
+          });
+          await database.lostTallyOutbox.put({
+            ...operation,
+            operationId: crypto.randomUUID(),
+            expectedVersion: appliedRecord.serverVersion ?? null,
+            createdAt: new Date().toISOString(),
+            error: undefined,
+          });
+          await database.lostTallyOutbox.delete(operation.operationId);
+        } else {
+          await database.lostTallies.put(appliedRecord);
+          await database.lostTallyOutbox.delete(operation.operationId);
+        }
+      });
+    } catch (error) {
+      await database.lostTallyOutbox.update(operation.operationId, {
+        error: error instanceof Error ? error.message : "Lost Tally sync failed.",
+      });
+      await database.lostTallies.update(record.id, { syncState: "failed" });
+      throw error;
+    }
+  }
+
+  let afterId: string | null = null;
+  while (true) {
+    let query = supabase
+      .from("workspace_lost_tallies")
+      .select("id, workspace_id, tally_no, depositor, amount_deposited, department, created_at, found_at, updated_at, version")
+      .eq("workspace_id", workspace.id)
+      .order("id", { ascending: true })
+      .limit(500);
+    if (afterId) query = query.gt("id", afterId);
+    const { data, error } = await query;
+    if (error) throw new Error(error.message);
+    if (!data?.length) break;
+
+    for (const row of data) {
+      const remote = toLocalLostTally(parseServerLostTally(row));
+      afterId = remote.id;
+      const queued = await database.lostTallyOutbox.where("tallyId").equals(remote.id).first();
+      if (queued) continue;
+      const existing = await database.lostTallies.get(remote.id);
+      if (existing?.syncState === "conflict") {
+        await database.lostTallies.update(remote.id, { conflictSnapshot: remote });
+      } else if (!existing || (existing.serverVersion ?? 0) <= (remote.serverVersion ?? 0)) {
+        await database.lostTallies.put(remote);
+      }
+    }
+    if (data.length < 500) break;
+  }
+
+  const remaining = await pendingLostTallyCount(workspace.id);
+  if (remaining > 0) throw new Error(`${remaining} Lost Tally change(s) still need attention.`);
+}
+
+export async function resolveLostTallyConflict(
+  record: LostTallyRecord,
+  choice: "local" | "server",
+): Promise<void> {
+  await reconcileLostTallyConflict(record, choice);
 }
 
 function parseServerItem(value: unknown): ServerItem {
@@ -447,6 +690,7 @@ export async function syncWorkspace(workspace: Workspace): Promise<void> {
     if (data.length < 500) break;
   }
 
+  await syncWorkspaceLostTallies(workspace);
   const remaining = await pendingCount(workspace.id);
   if (remaining > 0) throw new Error(`${remaining} change(s) still need attention.`);
 }
