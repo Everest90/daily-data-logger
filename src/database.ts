@@ -1,11 +1,12 @@
 import Dexie, { type Table } from "dexie";
-import type { LogRecord, OutboxOperation } from "./types";
+import type { LogRecord, LostTallyRecord, OutboxOperation } from "./types";
 
 const MIGRATION_KEY = "localStorageMigration.v1";
 const LEGACY_STORAGE_KEY = "daily-data-logger.records.v1";
 
 class LoggerDatabase extends Dexie {
   entries!: Table<LogRecord, string>;
+  lostTallies!: Table<LostTallyRecord, string>;
   outbox!: Table<OutboxOperation, string>;
   metadata!: Table<{ key: string; value: string }, string>;
 
@@ -13,6 +14,12 @@ class LoggerDatabase extends Dexie {
     super("daily-data-logger");
     this.version(1).stores({
       entries: "id, workspaceId, date, updatedAt, syncState, deletedAt",
+      outbox: "operationId, entryId, workspaceId, createdAt",
+      metadata: "key",
+    });
+    this.version(2).stores({
+      entries: "id, workspaceId, date, updatedAt, syncState, deletedAt",
+      lostTallies: "id, tallyNo, createdAt, foundAt",
       outbox: "operationId, entryId, workspaceId, createdAt",
       metadata: "key",
     });
@@ -79,8 +86,8 @@ export async function removeLocalRecord(recordId: string): Promise<void> {
   });
 }
 
-export async function replaceLocalRecords(records: LogRecord[]): Promise<void> {
-  await database.transaction("rw", database.entries, database.outbox, async () => {
+export async function replaceLocalRecords(records: LogRecord[], lostTallies: LostTallyRecord[] = []): Promise<void> {
+  await database.transaction("rw", database.entries, database.lostTallies, database.outbox, async () => {
     const allRecords = await database.entries.toArray();
     const localIds = new Set(allRecords.filter((record) => record.workspaceId === null).map((record) => record.id));
     const ids = [...localIds];
@@ -95,9 +102,30 @@ export async function replaceLocalRecords(records: LogRecord[]): Promise<void> {
         conflictSnapshot: null,
       })));
     }
+    await database.lostTallies.clear();
+    if (lostTallies.length) await database.lostTallies.bulkPut(lostTallies);
     const localOperations = await database.outbox.toArray();
     const obsolete = localOperations.filter((operation) => localIds.has(operation.entryId));
     if (obsolete.length) await database.outbox.bulkDelete(obsolete.map((operation) => operation.operationId));
+  });
+}
+
+export async function listLostTallies(): Promise<LostTallyRecord[]> {
+  return (await database.lostTallies.toArray())
+    .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+}
+
+export async function saveLostTally(record: LostTallyRecord): Promise<void> {
+  await database.transaction("rw", database.lostTallies, async () => {
+    if (!record.foundAt) {
+      const activeDuplicate = await database.lostTallies
+        .where("tallyNo")
+        .equals(record.tallyNo)
+        .filter((existing) => !existing.foundAt && existing.id !== record.id)
+        .first();
+      if (activeDuplicate) throw new Error(`Tally No ${record.tallyNo} is already marked as lost.`);
+    }
+    await database.lostTallies.put(record);
   });
 }
 

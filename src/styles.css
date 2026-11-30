@@ -200,6 +200,7 @@ h1,h2,h3,p { overflow-wrap:anywhere; }
 @media (max-width: 800px) {
   .dashboard-layout { grid-template-columns:1fr; }.stats-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .records-panel { grid-row:2; }.form-panel { grid-row:1; }.record-list { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .lost-tally-layout { grid-template-columns:1fr; }
 }
 @media (max-width: 580px) {
   main { padding-left:13px!important;padding-right:13px!important; }
@@ -215,6 +216,7 @@ h1,h2,h3,p { overflow-wrap:anywhere; }
   .record-list { grid-template-columns:1fr; }.record-item{align-items:flex-start}.item-meta{gap:4px}.pill{font-size:8px;padding:2px 5px}.status-toggle{font-size:8px}
   .filter-grid { grid-template-columns:1fr 1fr; }.filter-grid .field:last-of-type{grid-column:1/-1}
   .history-tools { grid-template-columns:1fr 1fr; }.history-tools .search-field{grid-column:1/-1}.history-count{justify-self:end}
+  .lost-tally-register { padding:11px; }.lost-tally-card { align-items:flex-start; flex-direction:column; }.found-button { align-self:flex-start; }
 }
 @media (max-width: 380px) {
   .brand small { display:none; }.today-chip { display:none; }.tab-tools .button{font-size:8px;padding:5px}.form-grid.two-col{grid-template-columns:1fr}
@@ -249,6 +251,23 @@ h1,h2,h3,p { overflow-wrap:anywhere; }
 .code-input-row input { flex:1; min-width:0; }
 .workspace-dialog .form-actions { justify-content:flex-end; }
 
+.lost-tally-layout { display:grid; grid-template-columns:minmax(290px,.78fr) minmax(0,1.22fr); gap:16px; align-items:start; }
+.lost-tally-form .form-actions { margin-top:12px; }
+.lost-tally-note { line-height:1.55; }
+.lost-tally-register { padding:17px; }
+.lost-tally-register .panel-heading { margin-bottom:13px; }
+.lost-tally-list { display:grid; gap:9px; margin-top:12px; }
+.lost-tally-card { display:flex; align-items:center; justify-content:space-between; gap:14px; padding:13px; border:1px solid var(--line); border-radius:10px; background:var(--surface-raised); }
+.lost-tally-details { min-width:0; }
+.lost-tally-title { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.lost-tally-title strong { font-size:12px; }
+.lost-tally-status { padding:3px 8px; border-radius:999px; background:color-mix(in srgb,var(--amber) 13%,transparent); color:var(--amber); font-size:9px; font-weight:700; }
+.lost-tally-status[data-found="true"] { background:color-mix(in srgb,var(--green) 13%,transparent); color:var(--green); }
+.lost-tally-details p { margin:5px 0 0; color:var(--muted); font-size:10px; }
+.lost-tally-details small { display:block; margin-top:5px; color:var(--faint); font-size:9px; }
+.lost-tally-details .found-time { color:var(--green); }
+.found-button { flex:0 0 auto; }
+
 @media (max-width: 700px) {
   .topbar { height:auto; flex-wrap:wrap; gap:10px; padding-bottom:12px; }
   .topbar-actions { width:100%; justify-content:flex-start; gap:6px; }
@@ -257,4 +276,16 @@ h1,h2,h3,p { overflow-wrap:anywhere; }
   .topbar-actions .icon-button { flex:0 0 34px; }
   .sync-banner { align-items:flex-start; }
   .sync-banner .text-button { margin-left:0; }
+}
+
+@media (max-width: 800px) {
+  .lost-tally-layout { grid-template-columns:minmax(0,1fr); }
+}
+
+@media (max-width: 580px) {
+  .page-tabs { flex-wrap:wrap; }
+  .tab-tools { flex:1 1 100%; margin-left:0; justify-content:flex-start; }
+  .lost-tally-register { padding:11px; }
+  .lost-tally-card { align-items:flex-start; flex-direction:column; }
+  .found-button { align-self:flex-start; }
 }

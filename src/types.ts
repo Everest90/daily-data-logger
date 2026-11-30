@@ -28,6 +28,16 @@ export type LogRecord = {
   conflictSnapshot?: LogRecord | null;
 };
 
+export type LostTallyRecord = {
+  id: string;
+  tallyNo: string;
+  depositor: string;
+  amount: number;
+  department: string;
+  createdAt: string;
+  foundAt: string | null;
+};
+
 export type Workspace = {
   id: string;
   name: string;

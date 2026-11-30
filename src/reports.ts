@@ -18,13 +18,13 @@ export async function downloadPdfReport(
   const tableWidth = pageWidth - margin * 2;
   const columns = [
     { title: "Date", width: 21, value: (record: LogRecord) => formatDate(record.date, { day: "2-digit", month: "short", year: "2-digit" }) },
-    { title: "Label", width: 17, value: (record: LogRecord) => record.label },
+    { title: "Tally No", width: 17, value: (record: LogRecord) => record.label },
     { title: "Depositor", width: 28, value: (record: LogRecord) => record.depositor },
     { title: "Item", width: 25, value: (_record: LogRecord, item: LogRecord["items"][number]) => item.type === "Others" ? item.detail.replace(/^Other item: /, "") : item.type },
     { title: "Statement / detail", width: 48, value: (_record: LogRecord, item: LogRecord["items"][number]) => `${item.statement}${item.detail && item.type !== "Others" ? ` · ${item.detail}` : ""}` },
     { title: "Payment", width: 19, value: (_record: LogRecord, item: LogRecord["items"][number]) => item.payment },
     { title: "Collector", width: 25, value: (_record: LogRecord, item: LogRecord["items"][number]) => item.collector || "—" },
-    { title: "Status / done time", width: 29, value: (_record: LogRecord, item: LogRecord["items"][number]) => item.completed ? `Completed${item.completedAt ? ` · ${formatTime(item.completedAt)}` : ""}` : "Pending" },
+    { title: "Status / Collected", width: 29, value: (_record: LogRecord, item: LogRecord["items"][number]) => item.completed ? `Collected${item.completedAt ? ` · ${formatTime(item.completedAt)}` : ""}` : "Pending" },
     { title: "Created", width: 23, value: (record: LogRecord) => formatTime(record.createdAt) },
   ];
   const totalItems = records.reduce((sum, record) => sum + record.items.length, 0);

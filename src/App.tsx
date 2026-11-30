@@ -5,11 +5,13 @@ import {
   copyLocalRecordsToWorkspace,
   getRecord,
   initializeDatabase,
+  listLostTallies,
   listRecords,
   localRecordCount,
   pendingCount as getPendingCount,
   removeLocalRecord,
   replaceLocalRecords,
+  saveLostTally as saveLostTallyToDatabase,
   saveRecord,
   setMetadata,
   getMetadata,
@@ -18,7 +20,7 @@ import { downloadPdfReport } from "./reports";
 import { formatDate, formatTime } from "./reportFormatting";
 import { supabaseConfigured } from "./supabase";
 import { accessWorkspace, resolveConflict, syncWorkspace } from "./sync";
-import type { LogRecord, Payment, RecordItem, Workspace } from "./types";
+import type { LogRecord, LostTallyRecord, Payment, RecordItem, Workspace } from "./types";
 
 type DraftItem = Omit<RecordItem, "id"> & { id?: string; collectorName?: string };
 type QuickDraftItem = { id: string; type: string; statement: string; detail: string };
@@ -136,16 +138,43 @@ function isValidRecord(value: unknown): value is LogRecord {
   return new Set(candidate.items.map((item) => item.id)).size === candidate.items.length;
 }
 
-function parseBackup(value: unknown): LogRecord[] {
+function isValidLostTally(value: unknown): value is LostTallyRecord {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Partial<LostTallyRecord>;
+  const tallyNo = typeof candidate.tallyNo === "string" ? Number(candidate.tallyNo) : NaN;
+  return typeof candidate.id === "string" && !!candidate.id &&
+    typeof candidate.tallyNo === "string" && Number.isInteger(tallyNo) && tallyNo >= 1 && tallyNo <= 10000 &&
+    typeof candidate.depositor === "string" && !!candidate.depositor.trim() &&
+    typeof candidate.amount === "number" && Number.isFinite(candidate.amount) && candidate.amount >= 0 &&
+    typeof candidate.department === "string" &&
+    typeof candidate.createdAt === "string" && !Number.isNaN(Date.parse(candidate.createdAt)) &&
+    (candidate.foundAt === null || (typeof candidate.foundAt === "string" && !Number.isNaN(Date.parse(candidate.foundAt))));
+}
+
+function parseBackup(value: unknown): { records: LogRecord[]; lostTallies: LostTallyRecord[] } {
   if (!value || typeof value !== "object") throw new Error("The selected file is not a Daily Data Logger backup.");
-  const backup = value as { format?: unknown; version?: unknown; records?: unknown };
-  if (backup.format !== "daily-data-logger-backup" || backup.version !== 1 || !Array.isArray(backup.records)) {
+  const backup = value as { format?: unknown; version?: unknown; records?: unknown; lostTallies?: unknown };
+  if (backup.format !== "daily-data-logger-backup" ||
+    (backup.version !== 1 && backup.version !== 2) ||
+    !Array.isArray(backup.records)) {
     throw new Error("Unsupported backup format. Choose a Daily Data Logger JSON backup.");
   }
   if (!backup.records.every(isValidRecord)) throw new Error("Backup validation failed. No data was imported.");
   const ids = backup.records.map((record) => record.id);
   if (new Set(ids).size !== ids.length) throw new Error("The backup contains duplicate record IDs.");
-  return backup.records;
+  const lostTallies = backup.version === 1 ? [] : backup.lostTallies;
+  if (!Array.isArray(lostTallies) || !lostTallies.every(isValidLostTally)) {
+    throw new Error("Lost Tally backup validation failed. No data was imported.");
+  }
+  const lostTallyIds = lostTallies.map((record) => record.id);
+  if (new Set(lostTallyIds).size !== lostTallyIds.length) {
+    throw new Error("The backup contains duplicate Lost Tally IDs.");
+  }
+  const activeTallies = lostTallies.filter((record) => !record.foundAt).map((record) => normalizeLabel(record.tallyNo));
+  if (new Set(activeTallies).size !== activeTallies.length) {
+    throw new Error("The backup contains duplicate active Lost Tally numbers.");
+  }
+  return { records: backup.records, lostTallies };
 }
 
 function matchingItems(record: LogRecord, query: string, filters: Filters): RecordItem[] {
@@ -234,7 +263,13 @@ function App() {
   const [installPrompt, setInstallPrompt] = useState<InstallPrompt | null>(null);
   const [errorMessage, setErrorMessage] = useState("");
   const [theme, setTheme] = useState<"dark" | "light">(readTheme);
-  const [page, setPage] = useState<"today" | "history">("today");
+  const [page, setPage] = useState<"today" | "history" | "lost-tally">("today");
+  const [lostTallies, setLostTallies] = useState<LostTallyRecord[]>([]);
+  const [lostTallyNo, setLostTallyNo] = useState("");
+  const [lostDepositor, setLostDepositor] = useState("");
+  const [lostAmount, setLostAmount] = useState("");
+  const [lostDepartment, setLostDepartment] = useState("");
+  const [lostSearch, setLostSearch] = useState("");
   const [search, setSearch] = useState("");
   const [filters, setFilters] = useState<Filters>({ item: "", payment: "", status: "" });
   const [historySearch, setHistorySearch] = useState("");
@@ -260,6 +295,9 @@ function App() {
   const blockedLabels = useMemo(() => new Set(records
     .filter((record) => !record.deletedAt && record.items.some((item) => !item.completed))
     .map((record) => normalizeLabel(record.label))), [records]);
+  const activeLostTallyNumbers = useMemo(() => new Set(lostTallies
+    .filter((record) => !record.foundAt)
+    .map((record) => normalizeLabel(record.tallyNo))), [lostTallies]);
   const activePinnedIds = useMemo(() => pinnedIds.filter((id) => records.some((record) => record.id === id)), [pinnedIds, records]);
   const completeAll = items.length > 0 && items.every((item) => item.completed);
   const quote = QUOTES[Math.floor((new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() - new Date(now.getFullYear(), 0, 0).getTime()) / 86400000) % QUOTES.length];
@@ -267,6 +305,11 @@ function App() {
   const sortedTodayRecords = useMemo(() => [...todayRecords].sort((a, b) =>
     Number(activePinnedIds.includes(b.id)) - Number(activePinnedIds.includes(a.id)) ||
     b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt)), [todayRecords, activePinnedIds]);
+  const visibleLostTallies = useMemo(() => {
+    const query = lostSearch.trim().toLocaleLowerCase();
+    return lostTallies.filter((record) => !query ||
+      [record.tallyNo, record.depositor, record.department].some((value) => value.toLocaleLowerCase().includes(query)));
+  }, [lostTallies, lostSearch]);
 
   useEffect(() => {
     let active = true;
@@ -296,10 +339,12 @@ function App() {
           const savedScope = await getMetadata(SCOPE_KEY);
           const restoredScope = savedScope === "workspace" && restoredWorkspace ? "workspace" : "local";
           const savedRecords = await listRecords(restoredScope === "workspace" ? restoredWorkspace?.id ?? null : null);
+          const savedLostTallies = await listLostTallies();
           if (active) {
             setWorkspace(restoredWorkspace);
             setDataScope(restoredScope);
             setRecords(savedRecords);
+            setLostTallies(savedLostTallies);
             setLocalCount(await localRecordCount());
             setStorageReady(true);
           }
@@ -310,6 +355,7 @@ function App() {
           if (active) {
             setToast({ kind: "error", message: error instanceof Error ? error.message : "Could not initialize local storage." });
             setRecords(await listRecords(null));
+            setLostTallies(await listLostTallies());
             setStorageReady(true);
           }
         }
@@ -319,6 +365,7 @@ function App() {
       void initializeDatabase([], false).then(async () => {
         if (active) {
           setRecords(await listRecords(null));
+          setLostTallies(await listLostTallies());
           setStorageReady(true);
         }
       }).catch((databaseError: unknown) => {
@@ -379,6 +426,10 @@ function App() {
     } catch (error) {
       setToast({ kind: "error", message: error instanceof Error ? `Could not load records: ${error.message}` : "Could not load records." });
     }
+  };
+
+  const refreshLostTallies = async () => {
+    setLostTallies(await listLostTallies());
   };
 
   const runSync = async (target = workspace) => {
@@ -485,11 +536,15 @@ function App() {
       return;
     }
     if (!isValidLabel(cleanLabel)) {
-      setToast({ kind: "error", message: "Label must be a whole number from 1 to 10000." });
+      setToast({ kind: "error", message: "Tally No must be a whole number from 1 to 10000." });
       return;
     }
     if (cleanLabel && blockedLabels.has(normalizeLabel(cleanLabel))) {
-      setToast({ kind: "error", message: "This label is still in use by an entry with pending items." });
+      setToast({ kind: "error", message: "This Tally No is still in use by an entry with pending items." });
+      return;
+    }
+    if (cleanLabel && activeLostTallyNumbers.has(normalizeLabel(cleanLabel))) {
+      setToast({ kind: "error", message: "This Tally No is recorded as lost and cannot be used until it is found." });
       return;
     }
     if (!items.length || items.some((item) => !item.type || !item.statement || !item.payment || (item.type === "Others" && !item.detail.trim()))) {
@@ -545,11 +600,15 @@ function App() {
       return;
     }
     if (!isValidLabel(cleanLabel)) {
-      setToast({ kind: "error", message: "Label must be a whole number from 1 to 10000." });
+      setToast({ kind: "error", message: "Tally No must be a whole number from 1 to 10000." });
       return;
     }
     if (cleanLabel && blockedLabels.has(normalizeLabel(cleanLabel))) {
-      setToast({ kind: "error", message: "This label is still in use by an entry with pending items." });
+      setToast({ kind: "error", message: "This Tally No is still in use by an entry with pending items." });
+      return;
+    }
+    if (cleanLabel && activeLostTallyNumbers.has(normalizeLabel(cleanLabel))) {
+      setToast({ kind: "error", message: "This Tally No is recorded as lost and cannot be used until it is found." });
       return;
     }
 
@@ -591,6 +650,54 @@ function App() {
     }
   };
 
+  const saveLostTally = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const tallyValue = Number(lostTallyNo);
+    const amountValue = Number(lostAmount);
+    const depositorName = lostDepositor.trim();
+    if (!Number.isInteger(tallyValue) || tallyValue < 1 || tallyValue > 10000 ||
+      !depositorName || !Number.isFinite(amountValue) || amountValue < 0) {
+      setToast({ kind: "error", message: "Enter a valid Tally No, depositor name, and amount deposited." });
+      return;
+    }
+    const normalizedTallyNo = String(tallyValue);
+    if (activeLostTallyNumbers.has(normalizedTallyNo)) {
+      setToast({ kind: "error", message: "This Tally No is already recorded as lost." });
+      return;
+    }
+    const record: LostTallyRecord = {
+      id: crypto.randomUUID(),
+      tallyNo: normalizedTallyNo,
+      depositor: depositorName,
+      amount: amountValue,
+      department: lostDepartment.trim(),
+      createdAt: new Date().toISOString(),
+      foundAt: null,
+    };
+    try {
+      await saveLostTallyToDatabase(record);
+      await refreshLostTallies();
+      setLostTallyNo("");
+      setLostDepositor("");
+      setLostAmount("");
+      setLostDepartment("");
+      setToast({ kind: "success", message: `Tally No ${normalizedTallyNo} recorded as lost.` });
+    } catch (error) {
+      setToast({ kind: "error", message: error instanceof Error ? `Could not save Lost Tally: ${error.message}` : "Could not save Lost Tally." });
+    }
+  };
+
+  const markLostTallyFound = async (record: LostTallyRecord) => {
+    if (record.foundAt) return;
+    try {
+      await saveLostTallyToDatabase({ ...record, foundAt: new Date().toISOString() });
+      await refreshLostTallies();
+      setToast({ kind: "success", message: `Tally No ${record.tallyNo} marked as found.` });
+    } catch (error) {
+      setToast({ kind: "error", message: error instanceof Error ? `Could not update Lost Tally: ${error.message}` : "Could not update Lost Tally." });
+    }
+  };
+
   const startInlineEdit = (record: LogRecord) => {
     if (record.syncState === "conflict") return;
     setInlineEditingId(record.id);
@@ -604,12 +711,17 @@ function App() {
       return false;
     }
     if (!isValidLabel(nextLabel)) {
-      setToast({ kind: "error", message: "Label must be a whole number from 1 to 10000." });
+      setToast({ kind: "error", message: "Tally No must be a whole number from 1 to 10000." });
+      return false;
+    }
+    if (nextLabel && normalizeLabel(nextLabel) !== normalizeLabel(record.label) &&
+      activeLostTallyNumbers.has(normalizeLabel(nextLabel))) {
+      setToast({ kind: "error", message: "This Tally No is recorded as lost and cannot be used until it is found." });
       return false;
     }
     if (nextLabel && normalizeLabel(nextLabel) !== normalizeLabel(record.label) &&
       !isLabelReusable(records, nextLabel, record.id)) {
-      setToast({ kind: "error", message: "This label is still in use by another entry with pending items." });
+      setToast({ kind: "error", message: "This Tally No is still in use by another entry with pending items." });
       return false;
     }
     if (changes.items.some((item) =>
@@ -764,7 +876,7 @@ function App() {
 
   const exportBackup = () => {
     const backupRecords = records.filter((record) => !record.deletedAt).map(normalizeRecord);
-    const blob = new Blob([JSON.stringify({ format: "daily-data-logger-backup", version: 1, exportedAt: new Date().toISOString(), records: backupRecords }, null, 2)], { type: "application/json" });
+    const blob = new Blob([JSON.stringify({ format: "daily-data-logger-backup", version: 2, exportedAt: new Date().toISOString(), records: backupRecords, lostTallies }, null, 2)], { type: "application/json" });
     const link = document.createElement("a");
     const url = URL.createObjectURL(blob);
     link.href = url;
@@ -779,12 +891,13 @@ function App() {
     try {
       const parsed = parseBackup(JSON.parse(await file.text()));
       if (dataScope !== "local") throw new Error("Switch to Local device before restoring a backup. This keeps shared workspace data safe.");
-      if (!window.confirm(`Restore ${parsed.length} records from this backup? This replaces the records currently saved in this browser.`)) return;
-      const localRecords = parsed.map(normalizeRecord);
-      await replaceLocalRecords(localRecords);
+      if (!window.confirm(`Restore ${parsed.records.length} records and ${parsed.lostTallies.length} Lost Tally records from this backup? This replaces the records currently saved in this browser.`)) return;
+      const localRecords = parsed.records.map(normalizeRecord);
+      await replaceLocalRecords(localRecords, parsed.lostTallies);
       await refreshRecords("local");
+      await refreshLostTallies();
       resetForm();
-      setToast({ kind: "success", message: `${parsed.length} records restored.` });
+      setToast({ kind: "success", message: `${parsed.records.length} records and ${parsed.lostTallies.length} Lost Tally records restored.` });
     } catch (error) {
       setToast({ kind: "error", message: error instanceof Error ? error.message : "Could not read this backup file." });
     } finally {
@@ -929,6 +1042,7 @@ function App() {
         <nav className="page-tabs" aria-label="Main views">
           <button type="button" className={page === "today" ? "tab active" : "tab"} onClick={() => setPage("today")}>Today <span>{todayRecords.length}</span></button>
           <button type="button" className={page === "history" ? "tab active" : "tab"} onClick={() => setPage("history")}>All records <span>{records.length}</span></button>
+          <button type="button" className={page === "lost-tally" ? "tab active" : "tab"} onClick={() => setPage("lost-tally")}>Lost Tally <span>{activeLostTallyNumbers.size}</span></button>
           <div className="tab-tools">
             <button type="button" className="button button-quiet" onClick={exportBackup}>Download backup</button>
             <button type="button" className="button button-quiet" onClick={() => fileInput.current?.click()} disabled={dataScope === "workspace"} title={dataScope === "workspace" ? "Switch to Local device before restoring a backup." : undefined}>Restore JSON</button>
@@ -955,7 +1069,7 @@ function App() {
               {reminders.length > 0 && <details className="reminder-box">
                 <summary><span className="reminder-icon">!</span><span><strong>{reminders.length} payment {reminders.length === 1 ? "reminder" : "reminders"}</strong><small>Pending items with Credit, None, or Not Yet payment</small></span><span className="summary-caret">⌄</span></summary>
                 <div className="reminder-list">{reminders.map(({ record, item }) => <button key={`${record.id}-${item.id}`} type="button" className="reminder-row" onClick={() => { setPage(record.date === today ? "today" : "history"); setSearch(""); setFilters({ item: "", payment: "", status: "" }); setHistorySearch(""); setHistoryFilters({ item: "", payment: "", status: "" }); startInlineEdit(record); }}>
-                  <span><strong>{record.depositor}</strong><small>{displayType(item)} · {record.label || "—"} · {formatDate(record.date, { month: "short", day: "numeric", year: "numeric" })}</small></span><span className="pill pill-amber">{item.payment}</span>
+                  <span><strong>{record.depositor}</strong><small>{displayType(item)} · Tally No {record.label || "—"} · {formatDate(record.date, { month: "short", day: "numeric", year: "numeric" })}</small></span><span className="pill pill-amber">{item.payment}</span>
                 </button>)}</div>
               </details>}
 
@@ -970,10 +1084,11 @@ function App() {
                   </div>
                   {entryMode === "quick" ? <form onSubmit={saveQuickEntry}>
                     <div className="form-grid two-col">
-                      <div className="field-with-suggestions"><Field label="Depositor name" required><input value={quickDepositor} onChange={(event) => setQuickDepositor(event.target.value)} placeholder="e.g. Jamie Lee" required maxLength={100} autoComplete="off" /></Field><DepositorSuggestions records={records} value={quickDepositor} onChoose={loadQuickEntryFromRecord} /></div>
-                      <Field label="Label (optional)"><input type="number" min={1} max={10000} step={1} value={quickLabel} onChange={(event) => setQuickLabel(event.target.value)} placeholder="1–10000" /></Field>
+                      <div className="field-with-suggestions"><Field label="Depositor name" required><input value={quickDepositor} onChange={(event) => setQuickDepositor(event.target.value)} placeholder="e.g. Ola" required maxLength={100} autoComplete="off" /></Field><DepositorSuggestions records={records} value={quickDepositor} onChoose={loadQuickEntryFromRecord} /></div>
+                      <Field label="Tally No (optional)"><input type="number" min={1} max={10000} step={1} value={quickLabel} onChange={(event) => setQuickLabel(event.target.value)} placeholder="1–10000" /></Field>
                     </div>
-                    {quickLabel.trim() && blockedLabels.has(normalizeLabel(quickLabel)) && <p className="label-warning" role="status">This label has an entry with pending items and cannot be reused yet.</p>}
+                    {quickLabel.trim() && blockedLabels.has(normalizeLabel(quickLabel)) && <p className="label-warning" role="status">This Tally No has an entry with pending items and cannot be reused yet.</p>}
+                    {quickLabel.trim() && activeLostTallyNumbers.has(normalizeLabel(quickLabel)) && <p className="label-warning" role="status">This Tally No is recorded as lost. Mark it Found before using it.</p>}
                     <div className="items-heading"><h3>Items <span className="count-badge">{quickItems.length}</span></h3><span className="muted">Item type and statement only</span></div>
                     <div className="item-stack">
                       {quickItems.map((item, index) => <fieldset className="item-card" key={item.id}>
@@ -991,15 +1106,16 @@ function App() {
                     </div>
                     <p className="muted quick-entry-note">Payment is automatically set to Not Yet.</p>
                     <div className="form-actions">
-                      <button type="submit" className="button button-primary" disabled={!!quickLabel.trim() && blockedLabels.has(normalizeLabel(quickLabel))}>Save quick entry</button>
+                      <button type="submit" className="button button-primary" disabled={!!quickLabel.trim() && (blockedLabels.has(normalizeLabel(quickLabel)) || activeLostTallyNumbers.has(normalizeLabel(quickLabel)))}>Save quick entry</button>
                       <button type="button" className="button button-quiet" onClick={() => { setQuickDepositor(""); setQuickLabel(""); setQuickItems([emptyQuickItem()]); }}>Clear form</button>
                     </div>
                   </form> : <form onSubmit={saveEntry}>
                     <div className="form-grid two-col">
-                      <div className="field-with-suggestions"><Field label="Depositor name" required><input value={depositor} onChange={(event) => setDepositor(event.target.value)} placeholder="e.g. Jamie Lee" required maxLength={100} autoComplete="off" /></Field><DepositorSuggestions records={records} value={depositor} onChoose={loadFullEntryFromRecord} /></div>
-                      <Field label="Label (optional)"><input type="number" min={1} max={10000} step={1} value={label} onChange={(event) => setLabel(event.target.value)} placeholder="1–10000" /></Field>
+                      <div className="field-with-suggestions"><Field label="Depositor name" required><input value={depositor} onChange={(event) => setDepositor(event.target.value)} placeholder="e.g. Ola" required maxLength={100} autoComplete="off" /></Field><DepositorSuggestions records={records} value={depositor} onChoose={loadFullEntryFromRecord} /></div>
+                      <Field label="Tally No (optional)"><input type="number" min={1} max={10000} step={1} value={label} onChange={(event) => setLabel(event.target.value)} placeholder="1–10000" /></Field>
                     </div>
-                    {label.trim() && blockedLabels.has(normalizeLabel(label)) && <p className="label-warning" role="status">This label has an entry with pending items and cannot be reused yet.</p>}
+                    {label.trim() && blockedLabels.has(normalizeLabel(label)) && <p className="label-warning" role="status">This Tally No has an entry with pending items and cannot be reused yet.</p>}
+                    {label.trim() && activeLostTallyNumbers.has(normalizeLabel(label)) && <p className="label-warning" role="status">This Tally No is recorded as lost. Mark it Found before using it.</p>}
 
                     <div className="items-heading"><h3>Items <span className="count-badge">{items.length}</span></h3><span className="muted">Add one or more items to this entry</span></div>
                     <div className="item-stack">
@@ -1026,7 +1142,7 @@ function App() {
                       <label className="check-label complete-all"><input type="checkbox" checked={completeAll} onChange={(event) => { const checked = event.target.checked; setItems((current) => current.map((item) => ({ ...item, completed: checked, completedAt: checked ? item.completedAt || new Date().toISOString() : "" }))); }} /><span>Mark all items completed</span></label>
                     </div>
                     <div className="form-actions">
-                      <button type="submit" className="button button-primary" disabled={!!label.trim() && blockedLabels.has(normalizeLabel(label))}>Save entry</button>
+                      <button type="submit" className="button button-primary" disabled={!!label.trim() && (blockedLabels.has(normalizeLabel(label)) || activeLostTallyNumbers.has(normalizeLabel(label)))}>Save entry</button>
                       <button type="button" className="button button-quiet" onClick={resetForm}>Clear form</button>
                     </div>
                   </form>}
@@ -1034,7 +1150,7 @@ function App() {
 
                 <section className="panel records-panel" aria-labelledby="today-records-heading">
                   <div className="panel-heading records-heading"><div><p className="eyebrow">Live register</p><h2 id="today-records-heading">Today’s records <span className="count-badge">{displayedToday.length}</span></h2></div><button type="button" className="button button-quiet compact" onClick={() => setShowFilters(!showFilters)} aria-expanded={showFilters}>☷ Filter</button></div>
-                  <label className="search-field"><span aria-hidden="true">⌕</span><input aria-label="Search today's records" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search depositor, label, item…" /><kbd>/</kbd></label>
+                  <label className="search-field"><span aria-hidden="true">⌕</span><input aria-label="Search today's records" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search depositor, Tally No, item…" /><kbd>/</kbd></label>
                   <p className="muted pin-count">{activePinnedIds.length}/5 entries pinned · Pinned matching entries appear first.</p>
                   <AnimatePresence initial={false}>
                     {showFilters && <motion.div className="filter-grid" initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ duration: motionDuration }}>
@@ -1049,7 +1165,7 @@ function App() {
               </div>
               <div className="data-footnote"><span className="privacy-dot" /> Data stays in this browser. Download a JSON backup regularly to keep a portable copy.</div>
             </motion.div>
-          ) : (
+          ) : page === "history" ? (
             <motion.div key="history" initial={{ opacity: 0, y: reduceMotion ? 0 : 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} transition={{ duration: motionDuration }}>
               <section className="section-heading">
                 <div><p className="eyebrow">Long-term register</p><h1>All records</h1><p className="muted">Every saved day, grouped chronologically. Records stay until you delete them.</p></div>
@@ -1076,6 +1192,47 @@ function App() {
                   </section>)}
                 </div>}
               </section>
+            </motion.div>
+          ) : (
+            <motion.div key="lost-tally" initial={{ opacity: 0, y: reduceMotion ? 0 : 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} transition={{ duration: motionDuration }}>
+              <section className="section-heading">
+                <div><p className="eyebrow">Tally control</p><h1>Lost Tally</h1><p className="muted">Record missing tally numbers and track when they are found.</p></div>
+              </section>
+              <div className="lost-tally-layout">
+                <form className="panel form-panel lost-tally-form" onSubmit={(event) => void saveLostTally(event)}>
+                  <div className="panel-heading"><div><p className="eyebrow">New report</p><h2>Record a lost tally</h2></div></div>
+                  <div className="form-grid two-col">
+                    <Field label="Tally No" required><input type="number" min={1} max={10000} step={1} value={lostTallyNo} onChange={(event) => setLostTallyNo(event.target.value)} placeholder="1–10000" required /></Field>
+                    <Field label="Depositor name" required><input value={lostDepositor} onChange={(event) => setLostDepositor(event.target.value)} placeholder="e.g. Ola" maxLength={100} required /></Field>
+                    <Field label="Amount deposited" required><input type="number" min={0} step="0.01" value={lostAmount} onChange={(event) => setLostAmount(event.target.value)} placeholder="0.00" required /></Field>
+                    <Field label="Department (optional)"><input value={lostDepartment} onChange={(event) => setLostDepartment(event.target.value)} placeholder="Department" maxLength={100} /></Field>
+                  </div>
+                  <p className="muted lost-tally-note">A Tally No marked as lost is blocked on entry forms. Mark it Found to release it for reuse.</p>
+                  <div className="form-actions"><button type="submit" className="button button-primary">Save lost tally</button></div>
+                </form>
+
+                <section className="panel history-panel lost-tally-register" aria-labelledby="lost-tally-records-heading">
+                  <div className="panel-heading records-heading">
+                    <div><p className="eyebrow">Register</p><h2 id="lost-tally-records-heading">Lost tally records <span className="count-badge">{lostTallies.length}</span></h2></div>
+                    <span className="muted">{activeLostTallyNumbers.size} currently lost</span>
+                  </div>
+                  <label className="search-field"><span aria-hidden="true">⌕</span><input aria-label="Search Lost Tally records" value={lostSearch} onChange={(event) => setLostSearch(event.target.value)} placeholder="Search Tally No, depositor, department…" /></label>
+                  <p className="muted lost-tally-note">Saved on this device, including while you are viewing a shared workspace.</p>
+                  {visibleLostTallies.length === 0
+                    ? <EmptyState title={lostTallies.length ? "No matching Lost Tally records" : "No lost tallies yet"} detail={lostTallies.length ? "Try another Tally No, depositor, or department." : "Use the form to record a lost tally."} />
+                    : <div className="lost-tally-list">{visibleLostTallies.map((record) => <article className="lost-tally-card" key={record.id}>
+                      <div className="lost-tally-details">
+                        <div className="lost-tally-title"><strong>Tally No {record.tallyNo}</strong><span className="lost-tally-status" data-found={record.foundAt ? "true" : "false"}>{record.foundAt ? "Found" : "Lost"}</span></div>
+                        <p>{record.depositor} <span className="dot">·</span> Amount deposited: {new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(record.amount)}</p>
+                        {record.department && <p>Department: {record.department}</p>}
+                        <small>Recorded {new Date(record.createdAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}</small>
+                        {record.foundAt && <small className="found-time">Found {new Date(record.foundAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}</small>}
+                      </div>
+                      {!record.foundAt && <button type="button" className="button button-outline found-button" onClick={() => void markLostTallyFound(record)}>Found</button>}
+                    </article>)}</div>}
+                </section>
+              </div>
+              <div className="data-footnote"><span className="privacy-dot" /> Lost Tally records are saved in this browser and included in JSON backups.</div>
             </motion.div>
           )}
         </AnimatePresence>
@@ -1178,7 +1335,7 @@ function InlineRecordEditor({ record, allRecords, onSave, onCancel }: {
   return <form className="inline-editor" onSubmit={(event) => void submit(event)}>
     <div className="form-grid two-col">
     <div className="field-with-suggestions"><Field label="Depositor name" required><input value={depositor} onChange={(event) => setDepositor(event.target.value)} maxLength={100} required autoComplete="off" /></Field><DepositorSuggestions records={allRecords} value={depositor} onChoose={loadExistingRecord} /></div>
-      <Field label="Label (optional)"><input type="number" min={1} max={10000} step={1} value={label} onChange={(event) => setLabel(event.target.value)} placeholder="1–10000" /></Field>
+      <Field label="Tally No (optional)"><input type="number" min={1} max={10000} step={1} value={label} onChange={(event) => setLabel(event.target.value)} placeholder="1–10000" /></Field>
     </div>
     <div className="items-heading"><h3>Items <span className="count-badge">{items.length}</span></h3></div>
     <div className="item-stack">
@@ -1268,7 +1425,7 @@ function TodayTable({ records, allRecords, visibleItems, editingId, pinnedIds, o
   if (!records.length) return <EmptyState title="Nothing to show" detail="Try changing your search or filters, or add a new entry." />;
   return <div className="table-wrap" role="region" aria-label="Today's records table" tabIndex={0}>
     <table className="records-table">
-      <thead><tr><th scope="col">Label</th><th scope="col">Depositor</th><th scope="col">Item</th><th scope="col">Statement</th><th scope="col">Payment</th><th scope="col">Collector</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead>
+      <thead><tr><th scope="col">Tally No</th><th scope="col">Depositor</th><th scope="col">Item</th><th scope="col">Statement</th><th scope="col">Payment</th><th scope="col">Collector</th><th scope="col">Status</th><th scope="col">Actions</th></tr></thead>
       <tbody>{records.flatMap((record) => {
         if (editingId === record.id) return [<tr key={record.id}><td colSpan={8}><InlineRecordEditor record={record} allRecords={allRecords} onSave={(changes) => onSaveEdit(record, changes)} onCancel={onCancelEdit} /></td></tr>];
         const items = visibleItems(record);
@@ -1279,7 +1436,7 @@ function TodayTable({ records, allRecords, visibleItems, editingId, pinnedIds, o
           <td>{item.statement}{item.detail && !item.detail.startsWith("Other item: ") && <small>{item.detail}</small>}</td>
           <td><PaymentControl payment={item.payment} disabled={record.syncState === "conflict"} onChange={(payment) => void onPayment(record, item.id, payment)} /></td>
           <td>{item.collector || "—"}</td>
-          <td><button type="button" className={`status-toggle ${item.completed ? "complete" : "pending"}`} disabled={record.syncState === "conflict"} onClick={() => void onToggle(record, item.id)} aria-label={`${item.completed ? "Mark pending" : "Mark complete"}: ${displayType(item)}`}>{item.completed ? "✓ Done" : "○ Pending"}</button>{item.completed && item.completedAt && <small className="completed-time">Done at {formatTime(item.completedAt)}</small>}</td>
+          <td><button type="button" className={`status-toggle ${item.completed ? "complete" : "pending"}`} disabled={record.syncState === "conflict"} onClick={() => void onToggle(record, item.id)} aria-label={`${item.completed ? "Mark pending" : "Mark complete"}: ${displayType(item)}`}>{item.completed ? "✓ Collected" : "○ Pending"}</button>{item.completed && item.completedAt && <small className="completed-time">Collected at {formatTime(item.completedAt)}</small>}</td>
           {index === 0 && <td rowSpan={items.length}>{record.syncState !== "conflict" && <div className="table-actions"><button type="button" className={`text-button ${pinnedIds.includes(record.id) ? "pin-active" : ""}`} onClick={() => void onTogglePin(record)} aria-pressed={pinnedIds.includes(record.id)}>{pinnedIds.includes(record.id) ? "★ Pinned" : "☆ Pin"}</button><button type="button" className="text-button" onClick={() => onEdit(record)}>Edit</button><button type="button" className="text-button danger-text" onClick={() => { if (window.confirm(`Delete the entry for ${record.depositor}? You can undo this right after.`)) void onDelete(record); }}>Delete</button></div>}{record.syncState === "conflict" && <div className="conflict-actions"><span className="sync-chip">Conflict</span><button type="button" className="text-button" onClick={() => void onResolveConflict(record, "server")}>Use shared</button><button type="button" className="text-button" onClick={() => void onResolveConflict(record, "local")}>Keep mine</button></div>}</td>}
         </tr>);
       })}</tbody>
@@ -1307,7 +1464,7 @@ function RecordList({ records, allRecords, visibleItems, editingId, pinnedIds, o
   return <div className="record-list">
     {records.map((record) => <article className="record-card" key={record.id}>
       <div className="record-top">
-        <div className="record-person"><span className="avatar">{record.depositor.trim().charAt(0).toUpperCase()}</span><div><strong>{record.depositor}</strong><small>Label {record.label || "—"}{showDate ? ` · ${formatDate(record.date, { month: "short", day: "numeric" })}` : ""} · {formatTime(record.createdAt)}</small></div></div>
+        <div className="record-person"><span className="avatar">{record.depositor.trim().charAt(0).toUpperCase()}</span><div><strong>{record.depositor}</strong><small>Tally No {record.label || "—"}{showDate ? ` · ${formatDate(record.date, { month: "short", day: "numeric" })}` : ""} · {formatTime(record.createdAt)}</small></div></div>
         <div className="record-actions">
           {record.syncState === "pending" && <span className="sync-chip">Waiting to sync</span>}
           {record.syncState === "failed" && <span className="sync-chip sync-failed">Sync failed</span>}
@@ -1324,8 +1481,8 @@ function RecordList({ records, allRecords, visibleItems, editingId, pinnedIds, o
         : <div className="record-items">{visibleItems(record).map((item) => <div className="record-item" key={item.id}>
         <div className="item-description"><span className="item-symbol">{displayType(item) === "Phone" ? "◉" : displayType(item) === "Laptop" ? "▱" : "◇"}</span><div><strong>{displayType(item)} <span className="statement">· {item.statement}</span></strong><small>{item.detail && !item.detail.startsWith("Other item: ") ? item.detail : item.detail.startsWith("Other item: ") ? item.detail.slice(12) : "No additional details"}{item.collector ? ` · Collected by ${item.collector.startsWith("custom:") ? item.collector.slice(7) : item.collector === "__depositor" ? record.depositor : item.collector}` : ""}</small></div></div>
         <div className="item-meta"><PaymentControl payment={item.payment} disabled={record.syncState === "conflict"} onChange={(payment) => void onPayment(record, item.id, payment)} /><div className="status-stack"><button type="button" className={`status-toggle ${item.completed ? "complete" : "pending"}`} disabled={record.syncState === "conflict"} onClick={() => void onToggle(record, item.id)} aria-label={`${item.completed ? "Mark pending" : "Mark complete"}: ${displayType(item)}`}>
-          <span aria-hidden="true">{item.completed ? "✓" : "○"}</span>{item.completed ? "Done" : "Pending"}
-        </button>{item.completed && item.completedAt && <small className="completed-time">Done at {formatTime(item.completedAt)}</small>}</div></div>
+          <span aria-hidden="true">{item.completed ? "✓" : "○"}</span>{item.completed ? "Collected" : "Pending"}
+        </button>{item.completed && item.completedAt && <small className="completed-time">Collected at {formatTime(item.completedAt)}</small>}</div></div>
       </div>)}</div>}
     </article>)}
   </div>;
